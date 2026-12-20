@@ -3,12 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>실시간 화자구분 자막 (Gemini Transcribe 1 하이브리드)</title>
+  <title>Capturn — 실시간 화자구분 자막</title>
+  <meta name="description" content="Capturn: 누가 말했는지 구분해 보여주는 실시간 자막" />
   <meta name="theme-color" content="#0f172a" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="화자자막" />
+  <meta name="apple-mobile-web-app-title" content="Capturn" />
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" href="./icon-192.png" />
   <link rel="apple-touch-icon" href="./icon-192.png" />
@@ -83,16 +84,10 @@
     <div class="max-w-4xl mx-auto flex items-center justify-between gap-2">
       <div class="flex items-center gap-2 min-w-0">
         <div id="statusDot" class="w-3 h-3 rounded-full bg-slate-500 shrink-0"></div>
-        <h1 class="text-base sm:text-lg font-bold truncate">실시간 화자구분 자막</h1>
+        <h1 class="text-base sm:text-lg font-bold truncate">Capturn <span class="text-xs sm:text-sm font-medium" style="color: var(--text-muted);">실시간 화자구분 자막</span></h1>
         <span id="statusBadge" class="hidden sm:inline-flex text-xs px-2 py-0.5 rounded-full bg-slate-700/80 text-slate-200 font-medium whitespace-nowrap">대기 중</span>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
-        <button id="btnDemo" type="button" class="text-xs sm:text-sm px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold transition whitespace-nowrap">
-          시연 보기
-        </button>
-        <button id="btnTheme" type="button" title="화면 테마 전환" class="p-2 rounded-lg border border-slate-600/60 hover:bg-slate-700/40 text-sm transition" aria-label="테마 전환">
-          🌙
-        </button>
         <button id="btnSettings" type="button" class="text-xs sm:text-sm px-2.5 py-1.5 rounded-lg border border-slate-600/60 hover:bg-slate-700/40 font-medium transition whitespace-nowrap">
           ⚙️ 설정
         </button>
@@ -110,15 +105,6 @@
       </div>
           </div>
 
-    <!-- 안드로이드 마이크 충돌 방지 모드 전환 -->
-    <div class="max-w-4xl mx-auto mt-2 grid grid-cols-2 gap-1.5 text-xs">
-      <button id="btnModeBrowser" type="button" class="py-1.5 px-2 rounded-lg font-bold transition bg-sky-500 text-slate-950 whitespace-nowrap">
-        무료 실시간 자막 (단독)
-      </button>
-      <button id="btnModeGemini" type="button" class="py-1.5 px-2 rounded-lg font-bold transition border border-slate-600/60 hover:bg-slate-700/40 whitespace-nowrap">
-        실시간 + 화자구분 (Gemini)
-      </button>
-    </div>
   </header>
 
   <!-- 오류/안내 배너 -->
@@ -142,7 +128,7 @@
           <strong>Gemini Transcribe 1</strong>에 보내 <strong>화자별(색상 구분)</strong>로 위쪽에 정리합니다.
         </p>
         <div class="flex flex-wrap justify-center gap-2 pt-1 text-xs">
-          <span class="px-2.5 py-1 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/30">API 키 없이도 실시간 받아쓰기·시연 가능</span>
+          <span class="px-2.5 py-1 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/30">말하면 바로 자막이 쌓입니다</span>
           <span class="px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">마이크 선택·감도 바로 확인</span>
           <span class="px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">화자 이름 눌러서 직접 수정</span>
         </div>
@@ -169,26 +155,22 @@
           <span id="costEstimate">예상 0원</span>
         </div>
       </div>
-      <div id="liveInterimBox" class="card border rounded-xl px-3.5 py-2.5 min-h-[58px] max-h-[120px] overflow-y-auto scroll-area caption-text font-medium">
-        <span id="liveInterimText" style="color: var(--text-muted);">여기에 말하는 내용이 즉시 표시됩니다…</span>
+      <div class="flex items-stretch gap-2">
+        <div id="liveInterimBox" class="card border rounded-xl px-3.5 py-2.5 min-h-[58px] max-h-[120px] flex-1 min-w-0 overflow-y-auto scroll-area caption-text font-medium">
+          <span id="liveInterimText" style="color: var(--text-muted);">여기에 말하는 내용이 즉시 표시됩니다…</span>
+        </div>
+        <div class="flex flex-col gap-1.5 shrink-0">
+          <button id="btnDiarizeNow" type="button" disabled class="flex-1 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs sm:text-sm transition whitespace-nowrap">
+            지금 화자 구분
+          </button>
+          <button id="btnStartStop" type="button" class="px-3 py-1.5 rounded-xl border border-slate-600/60 hover:bg-slate-700/40 font-bold text-xs transition whitespace-nowrap">
+            <span id="btnStartStopIcon">⏸</span>
+            <span id="btnStartStopLabel">일시정지</span>
+          </button>
+        </div>
       </div>
     </div>
   </section>
-
-  <!-- 하단 컨트롤 바 -->
-  <footer class="panel border-t px-3 sm:px-4 py-2.5 shrink-0 z-20">
-    <div class="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-      <div class="flex items-center gap-2 w-full sm:w-auto">
-        <button id="btnStartStop" type="button" class="flex-1 sm:flex-none sm:min-w-[140px] py-3 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 active:scale-[0.98] text-slate-950 font-extrabold text-sm sm:text-base transition flex items-center justify-center gap-2 shadow-lg whitespace-nowrap">
-          <span id="btnStartStopIcon">▶</span>
-          <span id="btnStartStopLabel">시작하기</span>
-        </button>
-        <button id="btnDiarizeNow" type="button" disabled class="flex-1 sm:flex-none py-3 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs sm:text-sm transition whitespace-nowrap">
-          지금 화자 구분
-        </button>
-      </div>
-    </div>
-  </footer>
 
   <!-- 설정 모달 -->
   <div id="settingsModal" class="hidden fixed inset-0 z-50 bg-black/70 flex items-end sm:items-center justify-center p-0 sm:p-4">
@@ -215,6 +197,13 @@
           </div>
           <input id="fontSizeSlider" type="range" min="16" max="40" value="22" class="w-full cursor-pointer" />
           <p class="text-xs" style="color: var(--text-muted);">대화록과 자막 글자 크기를 조절합니다. 변경 즉시 적용됩니다.</p>
+        </div>
+
+        <!-- 화면 테마 -->
+        <div class="space-y-1.5">
+          <label class="font-bold block">화면 테마</label>
+          <button id="btnTheme" type="button" title="화면 테마 전환" aria-label="테마 전환" class="w-full py-2.5 px-3 rounded-xl border border-slate-600/60 hover:bg-slate-700/40 text-sm font-medium transition">🌙 어두운 화면으로</button>
+          <p class="text-xs" style="color: var(--text-muted);">밝은 화면과 어두운 화면을 전환합니다.</p>
         </div>
 
         <!-- 저장된 화자 이름 -->
@@ -426,6 +415,11 @@
       const MAX_UNSENT_SEC = 600; // 침묵 미전송분이 이보다 길면 오래된 침묵은 버린다
       let recognition = null;
       let timerInterval = null;
+      // 자동 시작/종료: 실행하면 바로 시작하고, 페이지 이탈 시 정리한다.
+      let isStarting = false; // 자동 시작 중복 실행 방지
+      let userPaused = false; // 사용자가 직접 일시정지한 경우 자동 재개하지 않음
+      let autoStartFailed = false; // 권한 거부·키 없음 등 자동 시작 실패 → 재시도 버튼 표시
+      let wasRecordingBeforeHidden = false; // 화면 숨김으로 멈췄다가 복귀 시 재개
       let demoTimers = [];
 
       // ---------- DOM 참조 ----------
@@ -450,9 +444,6 @@
       const btnStartStopIcon = el('btnStartStopIcon');
       const btnStartStopLabel = el('btnStartStopLabel');
       const btnDiarizeNow = el('btnDiarizeNow');
-      const btnDemo = el('btnDemo');
-      const btnModeBrowser = el('btnModeBrowser');
-      const btnModeGemini = el('btnModeGemini');
       const btnTheme = el('btnTheme');
       const btnSettings = el('btnSettings');
       const settingsModal = el('settingsModal');
@@ -477,7 +468,7 @@
           if (saved.vocab) state.vocab = saved.vocab;
           if (saved.fontSize) state.fontSize = saved.fontSize;
           if (saved.theme) state.theme = saved.theme;
-          if (saved.mode === 'gemini' || saved.mode === 'browser') state.mode = saved.mode;
+          state.mode = 'gemini'; // 모드 선택 UI 제거: Gemini 화자구분 모드로 고정
         } catch (e) { /* sandbox ignore */ }
       }
 
@@ -541,10 +532,10 @@
       function applyTheme() {
         if (state.theme === 'light') {
           document.body.classList.add('theme-light');
-          btnTheme.textContent = '☀️';
+          btnTheme.textContent = '🌙 어두운 화면으로';
         } else {
           document.body.classList.remove('theme-light');
-          btnTheme.textContent = '🌙';
+          btnTheme.textContent = '☀️ 밝은 화면으로';
         }
         renderTranscript();
       }
@@ -556,18 +547,8 @@
       }
 
       function applyModeUI() {
-        if (window.VoiceTag) {
-          btnModeBrowser.style.display = 'none';
-          btnModeGemini.className = 'col-span-2 py-1.5 px-2 rounded-lg font-bold transition bg-emerald-500 text-slate-950 whitespace-nowrap';
-          return;
-        }
-        if (state.mode === 'gemini') {
-          btnModeGemini.className = 'py-1.5 px-2 rounded-lg font-bold transition bg-emerald-500 text-slate-950 whitespace-nowrap';
-          btnModeBrowser.className = 'py-1.5 px-2 rounded-lg font-bold transition border border-slate-600/60 hover:bg-slate-700/40 whitespace-nowrap';
-        } else {
-          btnModeBrowser.className = 'py-1.5 px-2 rounded-lg font-bold transition bg-sky-500 text-slate-950 whitespace-nowrap';
-          btnModeGemini.className = 'py-1.5 px-2 rounded-lg font-bold transition border border-slate-600/60 hover:bg-slate-700/40 whitespace-nowrap';
-        }
+        // 모드 선택 UI는 제거됨: Gemini 화자구분 모드로 고정 운용한다.
+        state.mode = 'gemini';
       }
 
       function setMode(nextMode) {
@@ -590,23 +571,20 @@
         if (state.isRecording) {
           statusDot.className = 'w-3 h-3 rounded-full bg-rose-500 recording-dot shrink-0';
           statusBadge.textContent = state.isDiarizing ? '화자 분석 중…' : '듣는 중';
-          btnStartStop.className = 'flex-1 sm:flex-none sm:min-w-[140px] py-3 px-4 rounded-xl bg-rose-500 hover:bg-rose-400 active:scale-[0.98] text-white font-extrabold text-sm sm:text-base transition flex items-center justify-center gap-2 shadow-lg whitespace-nowrap';
-          btnStartStopIcon.textContent = '■';
-          btnStartStopLabel.textContent = '중지';
+          btnStartStopIcon.textContent = '⏸';
+          btnStartStopLabel.textContent = '일시정지';
           btnDiarizeNow.disabled = !state.apiKey || state.isDiarizing;
         } else if (state.isDemo) {
           statusDot.className = 'w-3 h-3 rounded-full bg-indigo-400 recording-dot shrink-0';
           statusBadge.textContent = '시연 중';
-          btnStartStop.className = 'flex-1 sm:flex-none sm:min-w-[140px] py-3 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 active:scale-[0.98] text-slate-950 font-extrabold text-sm sm:text-base transition flex items-center justify-center gap-2 shadow-lg whitespace-nowrap';
           btnStartStopIcon.textContent = '▶';
-          btnStartStopLabel.textContent = '시작하기';
+          btnStartStopLabel.textContent = '재개';
           btnDiarizeNow.disabled = true;
         } else {
           statusDot.className = 'w-3 h-3 rounded-full bg-slate-500 shrink-0';
-          statusBadge.textContent = '대기 중';
-          btnStartStop.className = 'flex-1 sm:flex-none sm:min-w-[140px] py-3 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 active:scale-[0.98] text-slate-950 font-extrabold text-sm sm:text-base transition flex items-center justify-center gap-2 shadow-lg whitespace-nowrap';
+          statusBadge.textContent = autoStartFailed ? '시작 실패' : '일시정지';
           btnStartStopIcon.textContent = '▶';
-          btnStartStopLabel.textContent = '시작하기';
+          btnStartStopLabel.textContent = autoStartFailed ? '다시 시도' : '재개';
           btnDiarizeNow.disabled = true;
         }
         timerText.textContent = formatTime(state.elapsedSec);
@@ -1909,7 +1887,7 @@
             showBanner(msg, 'error');
             liveInterimText.textContent = msg;
             liveInterimText.style.color = '#fda4af';
-            return;
+            return false;
           }
           state.isRecording = true;
           state.elapsedSec = 0;
@@ -1929,17 +1907,23 @@
             updateStatusUI();
           }, 1000);
           updateStatusUI();
-          return;
+          return true;
         }
 
         // 모드 2: Gemini Transcribe 1 화자 구분 (MediaRecorder 전용 - SpeechRecognition 미사용으로 충돌 없음)
         if (!state.apiKey) {
-          showBanner('화자 구분 모드는 ⚙️ 설정에서 Gemini API 키 입력이 필요합니다. 키 없이 바로 테스트하려면 "무료 실시간 자막 (단독)" 모드를 누르세요.', 'warn');
-          return;
+          const msg = '자동 시작하려면 ⚙️ 설정에서 Gemini API 키를 먼저 입력해 주세요. 입력 후 저장하면 바로 시작합니다.';
+          showBanner(msg, 'warn');
+          liveInterimText.textContent = msg;
+          liveInterimText.style.color = '#fcd34d';
+          return false;
         }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          showBanner('이 브라우저 환경에서는 마이크 녹음이 지원되지 않습니다. HTTPS 주소의 최신 Chrome에서 열어 주세요.', 'error');
-          return;
+          const msg = '이 브라우저 환경에서는 마이크 녹음이 지원되지 않습니다. HTTPS 주소의 최신 Chrome에서 열어 주세요.';
+          showBanner(msg, 'error');
+          liveInterimText.textContent = msg;
+          liveInterimText.style.color = '#fda4af';
+          return false;
         }
         try {
           const constraints = {
@@ -2009,11 +1993,28 @@
           }, 1000);
 
           updateStatusUI();
+          return true;
         } catch (err) {
-          const msg = '마이크를 열 수 없습니다. 다른 앱이 마이크를 사용 중인지 확인하고 권한을 허용해 주세요.';
+          const msg = '마이크 권한이 거부됐거나 다른 앱이 마이크를 사용 중입니다. 권한을 허용한 뒤 아래 "다시 시도"를 눌러 주세요.';
           showBanner(msg, 'error');
           liveInterimText.textContent = msg;
           liveInterimText.style.color = '#fda4af';
+          return false;
+        }
+      }
+
+      // 앱 실행 시 자동 시작. 실패하면 안내 문구와 재시도 버튼(작은 재개 버튼)을 남긴다.
+      async function autoStartRecording() {
+        if (state.isRecording || isStarting || userPaused) return;
+        isStarting = true;
+        try {
+          const ok = await startRecording();
+          autoStartFailed = !ok && !state.isRecording;
+        } catch (e) {
+          autoStartFailed = true;
+        } finally {
+          isStarting = false;
+          updateStatusUI();
         }
       }
 
@@ -2097,7 +2098,7 @@
         const endT = setTimeout(() => {
           if (!state.isDemo) return;
           state.isDemo = false;
-          liveInterimText.textContent = '시연이 끝났습니다. 시작하기 버튼으로 직접 테스트해 보세요.';
+          liveInterimText.textContent = '시연이 끝났습니다.';
           liveInterimText.style.color = 'var(--text-muted)';
           diarizeCountdown.textContent = '시연 완료';
           updateStatusUI();
@@ -2312,17 +2313,18 @@
 
       // ---------- 이벤트 바인딩 ----------
       btnStartStop.addEventListener('click', () => {
-        if (state.isRecording) stopRecording();
-        else startRecording();
+        if (state.isRecording) {
+          userPaused = true;
+          stopRecording();
+        } else {
+          userPaused = false;
+          autoStartRecording();
+        }
       });
 
       btnDiarizeNow.addEventListener('click', () => {
         if (state.isRecording) triggerDiarizeFromRecording({ force: true });
       });
-
-      btnDemo.addEventListener('click', runDemo);
-      btnModeBrowser.addEventListener('click', () => setMode('browser'));
-      btnModeGemini.addEventListener('click', () => setMode('gemini'));
 
       btnTheme.addEventListener('click', () => {
         state.theme = state.theme === 'dark' ? 'light' : 'dark';
@@ -2362,6 +2364,7 @@
         settingsModal.classList.add('hidden');
         updateStatusUI();
         showToast('설정을 저장했습니다.');
+        if (!state.isRecording && !userPaused) autoStartRecording();
       });
 
       el('btnCancelSpeaker').addEventListener('click', closeSpeakerModal);
@@ -2482,10 +2485,21 @@
         el('installCard').style.display = 'none';
       }
       window.__vtNotify = (msg) => showToast(msg);
-      window.addEventListener('pagehide', () => persistTranscriptNow());
-      window.addEventListener('beforeunload', () => persistTranscriptNow());
+      function cleanupOnExit() {
+        persistTranscriptNow();
+        if (state.isRecording) stopRecording();
+      }
+      window.addEventListener('pagehide', cleanupOnExit);
+      window.addEventListener('beforeunload', cleanupOnExit);
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') persistTranscriptNow();
+        if (document.visibilityState === 'hidden') {
+          persistTranscriptNow();
+          wasRecordingBeforeHidden = state.isRecording && !userPaused;
+          if (state.isRecording) stopRecording();
+        } else if (document.visibilityState === 'visible' && wasRecordingBeforeHidden && !userPaused) {
+          wasRecordingBeforeHidden = false;
+          autoStartRecording();
+        }
       });
       loadPrefs();
       loadSavedSpeakerNames();
@@ -2495,6 +2509,8 @@
       applyTheme();
       updateStatusUI();
       updateInstallUI();
+      // 앱을 열면 바로 시작한다 (마이크 권한 거부 시 안내 + 재시도 버튼).
+      autoStartRecording();
     })();
   </script>
 </body>
