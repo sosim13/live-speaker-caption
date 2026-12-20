@@ -256,6 +256,14 @@
             <option value="0">수동으로만 ('지금 화자 구분' 버튼)</option>
           </select>
           <p class="text-xs" style="color: var(--text-muted);">시간(10·20초)이 아니라 새로 인식된 대화 분량이 기준만큼 쌓이면 자동으로 화자 구분을 실행합니다. 대화가 없으면 요청하지 않고, 길게 침묵해도 최대 45초에 한 번은 보정합니다.</p>
+          <label for="silenceSelect" class="font-bold block pt-1">말이 끊기면 바로 화자 구분</label>
+          <select id="silenceSelect" class="w-full px-3 py-2.5 rounded-xl border bg-slate-900/50 text-sm" style="border-color: var(--border-color); color: var(--text-main);">
+            <option value="1500">침묵 1.5초 후 바로</option>
+            <option value="1800">침묵 1.8초 후 바로 (추천)</option>
+            <option value="2500">침묵 2.5초 후 바로</option>
+            <option value="0">사용 안 함 (글자 수 기준만)</option>
+          </select>
+          <p class="text-xs" style="color: var(--text-muted);">글자 수가 기준에 못 미쳐도, 말이 끊기고 위 시간만큼 조용하면 짧은 발화까지 바로 화자 구분합니다.</p>
         </div>
 
         <!-- 언어 선택 -->
@@ -363,6 +371,7 @@
         micDeviceId: '',
         intervalSec: 20,
         diarizeChars: 100, // 이만큼 새 대화가 쌓이면 자동 화자 구분
+        silenceTriggerMs: 1800, // 말이 끊긴 뒤 이만큼 침묵하면 글자 수와 무관하게 화자 구분 (0=끔)
         diarizeCharsSinceLast: 0,
         lastDiarizeAtSec: 0,
         lang: 'ko-KR',
@@ -412,6 +421,11 @@
       // 겹침 구간으로 응답 라벨을 기존 라벨에 정렬한다.
       const OVERLAP_SEC = 20;
       const MIN_DIARIZE_CHARS = 15; // 새 대화가 이보다 적으면 자동/회전 요청을 보내지 않음 (침묵 비용 차단)
+      const SILENCE_MIN_CHARS = 5; // 침묵 트리거는 짧은 발화도 구분되게 최소 기준을 낮춘다
+      const SPEECH_LEVEL_PCT = 6; // 마이크 레벨이 이보다 크면 발화 중으로 본다
+      let lastSpeechActivityAtMs = 0; // 마지막 발화 감지 시각 (마이크 레벨/인식 이벤트)
+      let silenceTriggerArmed = false; // 새 발화가 있을 때만 무장, 발동 후 해제 (반복 실행 방지)
+      let lastSilenceCheckAtMs = 0; // 침묵 판정 스로틀
       const MAX_UNSENT_SEC = 600; // 침묵 미전송분이 이보다 길면 오래된 침묵은 버린다
       let recognition = null;
       let timerInterval = null;
@@ -452,6 +466,7 @@
       const apiKeyInput = el('apiKeyInput');
       const micSelect = el('micSelect');
       const intervalSelect = el('intervalSelect');
+      const silenceSelect = el('silenceSelect');
       const langSelect = el('langSelect');
       const vocabInput = el('vocabInput');
       const toast = el('toast');
@@ -464,6 +479,7 @@
           if (saved.micDeviceId) state.micDeviceId = saved.micDeviceId;
           if (typeof saved.intervalSec === 'number') state.intervalSec = saved.intervalSec;
           if (typeof saved.diarizeChars === 'number') state.diarizeChars = saved.diarizeChars;
+          if (typeof saved.silenceTriggerMs === 'number') state.silenceTriggerMs = saved.silenceTriggerMs;
           if (saved.lang) state.lang = saved.lang;
           if (saved.vocab) state.vocab = saved.vocab;
           if (saved.fontSize) state.fontSize = saved.fontSize;
@@ -479,6 +495,7 @@
             micDeviceId: state.micDeviceId,
             intervalSec: state.intervalSec,
             diarizeChars: state.diarizeChars,
+            silenceTriggerMs: state.silenceTriggerMs,
             lang: state.lang,
             vocab: state.vocab,
             fontSize: state.fontSize,
@@ -687,6 +704,63 @@
       }
       // === INCREMENTAL_LOGIC_END ===
 
+      // === SILENCE_LOGIC_START ===
+      // 침묵 트리거 판정 (순수 함수): 발화가 있었고(armed), 마지막 발화 후
+      // silenceMs 이상 조용하며, 미구분 대화가 minChars 이상일 때만 발동한다.
+      // 수동 모드(autoEnabled=false)나 구분 중에는 발동하지 않는다.
+      function shouldSilenceTrigger(opts) {
+        if (!opts || !opts.autoEnabled) return false;
+        if (!opts.isRecording || opts.isDiarizing || !opts.armed) return false;
+        if (!opts.silenceMs || opts.silenceMs <= 0) return false;
+        if (!opts.lastSpeechActivityAtMs) return false;
+        if ((opts.pendingChars || 0) < (opts.minChars == null ? 5 : opts.minChars)) return false;
+        return (opts.nowMs - opts.lastSpeechActivityAtMs) >= opts.silenceMs;
+      }
+      // === SILENCE_LOGIC_END ===
+
+      // 발화 감지: 마이크 레벨이 오르거나 인식 interim이 갱신되면 호출한다.
+      function noteSpeechActivity() {
+        if (!state.isRecording) return;
+        lastSpeechActivityAtMs = Date.now();
+        silenceTriggerArmed = true;
+      }
+
+      // 확정 문장 도착: 무장만 하고 발화 시각은 되돌리지 않는다.
+      // (실제 소리가 끝난 시점 기준으로 침묵을 재야 바로 발동한다.
+      //  마이크 미터가 없어 시각이 비었거나 오래됐으면 지금으로 잡는다.)
+      function noteFinalSegment() {
+        if (!state.isRecording) return;
+        silenceTriggerArmed = true;
+        const now = Date.now();
+        if (!lastSpeechActivityAtMs || now - lastSpeechActivityAtMs > 10000) {
+          lastSpeechActivityAtMs = now;
+        }
+      }
+
+      // 침묵이 이어지면 글자 수 기준과 무관하게 화자 구분을 실행한다.
+      // 마이크 미터 루프(rAF)와 1초 타이머에서 호출되며 200ms로 스로틀된다.
+      function maybeTriggerSilenceDiarize() {
+        const now = Date.now();
+        if (now - lastSilenceCheckAtMs < 200) return;
+        lastSilenceCheckAtMs = now;
+        const pendingChars = state.diarizeCharsSinceLast + (liveInterimBuffer || '').trim().length;
+        if (!shouldSilenceTrigger({
+          autoEnabled: state.diarizeChars > 0 && state.silenceTriggerMs > 0,
+          isRecording: state.isRecording,
+          isDiarizing: state.isDiarizing,
+          armed: silenceTriggerArmed,
+          silenceMs: state.silenceTriggerMs,
+          lastSpeechActivityAtMs,
+          nowMs: now,
+          pendingChars,
+          minChars: SILENCE_MIN_CHARS,
+        })) return;
+        // 같은 내용으로 반복 실행되지 않게 먼저 해제한다. 새 발화가 오면 다시 무장된다.
+        // 실패해도 글자 수/45초 보정 트리거가 재시도한다.
+        silenceTriggerArmed = false;
+        triggerDiarizeFromRecording({ minChars: SILENCE_MIN_CHARS, planPendingChars: pendingChars });
+      }
+
       function hideNewContentButton() {
         btnNewContent.classList.add('hidden');
       }
@@ -856,6 +930,8 @@
             }
             const rms = Math.sqrt(sum / data.length);
             const pct = Math.min(100, Math.round(rms * 320));
+            if (pct > SPEECH_LEVEL_PCT) noteSpeechActivity();
+            maybeTriggerSilenceDiarize();
             micLevelBar.style.width = pct + '%';
             if (pct > 65) {
               micLevelBar.className = 'h-full bg-rose-400 transition-all duration-75';
@@ -891,6 +967,7 @@
       // 진행 중인 부분 인식(partial)만 남긴다. 화자 구분 결과가 오면 교체된다.
       function setLivePartial(text) {
         const partial = String(text || '').trim();
+        if (partial) noteSpeechActivity();
         if (partial) {
           liveInterimText.textContent = partial;
           liveInterimText.style.color = 'var(--text-main)';
@@ -913,6 +990,7 @@
           source: 'interim',
         });
         state.diarizeCharsSinceLast += trimmed.length;
+        noteFinalSegment();
         renderTranscript({ newContent: true });
         schedulePersistTranscript();
       }
@@ -1616,8 +1694,10 @@
           totalSamples,
           lastSentSample,
           overlapSamples: OVERLAP_SEC * 16000,
-          pendingChars: options.pendingChars == null ? state.diarizeCharsSinceLast : options.pendingChars,
-          minChars: MIN_DIARIZE_CHARS,
+          pendingChars: options.planPendingChars == null
+            ? (options.pendingChars == null ? state.diarizeCharsSinceLast : options.pendingChars)
+            : options.planPendingChars,
+          minChars: options.minChars == null ? MIN_DIARIZE_CHARS : options.minChars,
           maxUnsentSamples: MAX_UNSENT_SEC * 16000,
           force: !!options.force,
         });
@@ -1948,6 +2028,8 @@
           state.diarizeCountdown = 0;
           state.diarizeCharsSinceLast = 0;
           state.lastDiarizeAtSec = 0;
+          lastSpeechActivityAtMs = 0;
+          silenceTriggerArmed = false;
           acquireWakeLock();
           liveInterimText.textContent = 'Live 1 실시간 자막 연결 중…';
           liveInterimText.style.color = 'var(--text-muted)';
@@ -1959,6 +2041,7 @@
           timerInterval = setInterval(() => {
             if (!state.isRecording) return;
             state.elapsedSec += 1;
+            maybeTriggerSilenceDiarize();
             if (!liveWsReady && !state.isDiarizing) {
               const totalBytes = recordedChunks.reduce((a, b) => a + b.size, 0);
               const kb = Math.round(totalBytes / 1024);
@@ -2020,6 +2103,7 @@
 
       function stopRecording() {
         state.isRecording = false;
+        silenceTriggerArmed = false;
         releaseWakeLock();
         stopLiveTranscribeWS(true);
         stopSpeechRecognition();
@@ -2343,6 +2427,7 @@
       btnSettings.addEventListener('click', () => {
         apiKeyInput.value = state.apiKey;
         intervalSelect.value = String(state.diarizeChars);
+        silenceSelect.value = String(state.silenceTriggerMs);
         langSelect.value = state.lang;
         vocabInput.value = state.vocab;
         refreshMicDevices();
@@ -2357,6 +2442,7 @@
         state.apiKey = apiKeyInput.value.trim();
         state.micDeviceId = micSelect.value;
         state.diarizeChars = parseInt(intervalSelect.value, 10) || 0;
+        state.silenceTriggerMs = parseInt(silenceSelect.value, 10) || 0;
         state.lang = langSelect.value;
         state.vocab = vocabInput.value.trim();
         state.diarizeCountdown = 0;
