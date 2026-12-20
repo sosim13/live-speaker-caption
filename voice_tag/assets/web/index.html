@@ -383,7 +383,7 @@
         elapsedSec: 0,
         diarizeCountdown: 0,
         editingSpeakerKey: null,
-        totalDiarizedSeconds: 0,
+        totalDiarizedSeconds: 0, // 화자 구분 API에 실제 전송한 누적 오디오 초 (겹침 포함)
       };
 
       // 오디오 / 타이머 핸들
@@ -393,6 +393,11 @@
       // WAV(16kHz PCM16 모노) 캡처 버퍼: 화자 구분 요청용
       let wavPcmChunks = [];
       let wavPcmSamples = 0;
+      // 증분 전송 추적: 버퍼는 절대 샘플 타임라인의 일부만 보관한다.
+      // wavBufferStartSample = 버퍼 첫 샘플의 절대 위치,
+      // lastSentSample = 화자 구분으로 전송 완료한 마지막 지점(절대 위치).
+      let wavBufferStartSample = 0;
+      let lastSentSample = 0;
       let wavSource = null;
       let wavProcessor = null;
       let wavMute = null;
@@ -414,11 +419,11 @@
       // 자동 스크롤: 맨 아래 근처에서만 새 카드를 따라가고, 위를 읽는 중이면 멈춘다.
       let transcriptFollowBottom = true;
       let transcriptInitialized = false;
-      // 윈도우 회전 시 직전 구간 마지막 약 20초를 겹침(overlap)으로 보관해,
-      // 다음 요청에 앞에 붙여 보내고 응답 라벨을 기존 라벨로 정렬한다.
+      // 증분 전송: 마지막 전송 지점 이후 새 오디오 + 직전 20초 겹침만 보낸다.
+      // 겹침 구간으로 응답 라벨을 기존 라벨에 정렬한다.
       const OVERLAP_SEC = 20;
-      let overlapPcm = null; // Int16Array(16kHz) | null
-      let overlapRefSegments = []; // 겹침 구간에 해당하는 마지막 확정 세그먼트(최대 6개)
+      const MIN_DIARIZE_CHARS = 15; // 새 대화가 이보다 적으면 자동/회전 요청을 보내지 않음 (침묵 비용 차단)
+      const MAX_UNSENT_SEC = 600; // 침묵 미전송분이 이보다 길면 오래된 침묵은 버린다
       let recognition = null;
       let timerInterval = null;
       let demoTimers = [];
@@ -605,9 +610,11 @@
           btnDiarizeNow.disabled = true;
         }
         timerText.textContent = formatTime(state.elapsedSec);
-        // Gemini Transcribe 1: 약 $0.19/시간 ≈ 256원/시간 (1,345원/$ 기준)
-        const ratePerHr = state.mode === 'gemini' ? 767 : 256;
-        const krw = Math.round(((state.mode === 'gemini' ? Math.max(state.elapsedSec, state.totalDiarizedSeconds) : state.totalDiarizedSeconds) / 3600) * ratePerHr);
+        // 실제 전송량 기준: 실시간 자막(Live 1 약 $0.38/시간 ≈ 511원)은 녹음 시간,
+        // 화자 구분(Transcribe 1 약 $0.19/시간 ≈ 256원)은 실제 전송한 오디오 초 누적.
+        const liveKrw = state.mode === 'gemini' ? (state.elapsedSec / 3600) * 511 : 0;
+        const diarizeKrw = (state.totalDiarizedSeconds / 3600) * 256;
+        const krw = Math.round(liveKrw + diarizeKrw);
         costEstimate.textContent = `예상 ${krw.toLocaleString()}원`;
       }
 
@@ -638,7 +645,69 @@
         );
         return [...(committed || []), ...(diarizedSegments || []), ...preservedInterim];
       }
+
+      // 증분 병합: 기존 확정 카드는 그대로 두고 새 diarized 카드를 뒤에 붙인다.
+      // 요청 시작 전 interim은 교체 대상이라 제거하고, 요청 중 확정된 interim은 뒤에 보존한다.
+      function mergeIncrementalSegments(currentSegments, newSegments, interimIdsAtStart) {
+        const ids = interimIdsAtStart instanceof Set ? interimIdsAtStart : new Set(interimIdsAtStart || []);
+        const base = [];
+        const preservedInterim = [];
+        for (const seg of currentSegments || []) {
+          if (seg && seg.source === 'interim' && !seg.locked) {
+            if (!ids.has(seg.id)) preservedInterim.push(seg);
+          } else if (seg) {
+            base.push(seg);
+          }
+        }
+        return [...base, ...(newSegments || []), ...preservedInterim];
+      }
       // === TRANSCRIPT_LOGIC_END ===
+
+      // === INCREMENTAL_LOGIC_START ===
+      // 증분 전송 범위 계산 (순수 함수).
+      // - 보낼 범위: [lastSentSample - overlap, totalSamples] (버퍼 시작보다 앞이면 버퍼 시작부터)
+      // - 새 오디오가 없거나, 강제 전송이 아닌데 새 대화가 minChars 미만이면 보내지 않는다.
+      //   (침묵 중 회전 요청 차단. 미전송분은 버퍼에 남아 다음 발화 때 함께 전송된다.)
+      // - 침묵 미전송분이 maxUnsentSamples를 넘으면 오래된 침묵을 버리도록
+      //   effectiveLastSentSample을 현재 끝으로 당긴다.
+      function planIncrementalSend(opts) {
+        const bufferStartSample = Math.max(0, opts.bufferStartSample || 0);
+        const totalSamples = Math.max(bufferStartSample, opts.totalSamples || 0);
+        let lastSentSample = Math.min(Math.max(bufferStartSample, opts.lastSentSample || 0), totalSamples);
+        const overlapSamples = Math.max(0, opts.overlapSamples || 0);
+        const pendingChars = opts.pendingChars || 0;
+        const minChars = opts.minChars == null ? 15 : opts.minChars;
+        const maxUnsentSamples = opts.maxUnsentSamples || 0;
+        const newSamples = totalSamples - lastSentSample;
+        const base = {
+          shouldSend: false,
+          reason: '',
+          sendStartSample: totalSamples,
+          sendEndSample: totalSamples,
+          overlapSamplesActual: 0,
+          newSamples,
+          sentSamples: 0,
+          effectiveLastSentSample: lastSentSample,
+        };
+        if (newSamples <= 0) return { ...base, reason: 'no-new-audio' };
+        if (!opts.force && pendingChars < minChars) {
+          if (maxUnsentSamples > 0 && newSamples > maxUnsentSamples) {
+            return { ...base, reason: 'silence-drop', effectiveLastSentSample: totalSamples };
+          }
+          return { ...base, reason: 'silence-skip' };
+        }
+        const sendStartSample = Math.max(bufferStartSample, lastSentSample - overlapSamples);
+        return {
+          ...base,
+          shouldSend: true,
+          reason: opts.force ? 'forced' : 'new-speech',
+          sendStartSample,
+          sendEndSample: totalSamples,
+          overlapSamplesActual: lastSentSample - sendStartSample,
+          sentSamples: totalSamples - sendStartSample,
+        };
+      }
+      // === INCREMENTAL_LOGIC_END ===
 
       function hideNewContentButton() {
         btnNewContent.classList.add('hidden');
@@ -1276,9 +1345,7 @@
       // 직전 확정 구간을 화자 라벨과 함께 문맥으로 만들어, 같은 목소리가 같은 번호로 유지되도록 유도
       function buildDiarizeContext() {
         if (!state.isRecording) return '';
-        const source = (committedSegments && committedSegments.length > 0)
-          ? committedSegments
-          : state.segments.filter((s) => s && s.source === 'diarized');
+        const source = state.segments.filter((s) => s && s.source === 'diarized');
         const prev = source.filter((s) => s && typeof s.text === 'string' && s.text.trim()).slice(-16);
         if (prev.length === 0) return '';
         const lines = prev.map((s) => `${getSpeakerLabel(s.speakerKey)}: ${s.text.trim()}`);
@@ -1298,7 +1365,7 @@
       async function callTranscribe1Diarize(audioBlob, durationSecApprox, alignOpts) {
         if (!state.apiKey) {
           showBanner('화자 구분을 사용하려면 설정(⚙️)에서 Gemini API 키를 입력해 주세요.', 'warn');
-          return;
+          return false;
         }
         state.isDiarizing = true;
         // 요청 오디오에 이미 포함된 interim 카드 id: 결과가 오면 diarized로 교체한다.
@@ -1375,18 +1442,19 @@
           state.totalDiarizedSeconds += durationSecApprox;
 
           if (parsed.length > 0) {
-            // 이전 확정 구간(committedSegments)을 유지한 채 현재 윈도우 결과만 갱신
             const tLabel = nowLabel();
-            const currentWindowSegs = parsed.map((p, i) => ({
+            const newSegs = parsed.map((p, i) => ({
               id: `d-${Date.now()}-${i}`,
               speakerKey: p.speakerKey,
               text: p.text,
               time: tLabel,
               source: 'diarized',
             }));
-            state.segments = mergeDiarizedSegments(
-              committedSegments, state.segments, currentWindowSegs, interimIdsAtStart
-            );
+            // 증분 전송 결과는 기존 확정 카드 뒤에 붙이고,
+            // 파일 화자구분은 기존처럼 현재 윈도우를 교체한다.
+            state.segments = (alignOpts && alignOpts.incremental)
+              ? mergeIncrementalSegments(state.segments, newSegs, interimIdsAtStart)
+              : mergeDiarizedSegments(committedSegments, state.segments, newSegs, interimIdsAtStart);
             renderTranscript({ newContent: true });
             persistTranscriptNow();
             hideBanner();
@@ -1398,8 +1466,10 @@
             console.warn('[diarize] empty parsed response:', JSON.stringify(data).slice(0, 2000));
             showToast('인식된 음성이 없습니다.');
           }
+          return true;
         } catch (err) {
           showBanner(`화자 구분 호출 실패: ${err.message || '네트워크 또는 키를 확인하세요.'}`, 'error');
+          return false;
         } finally {
           state.isDiarizing = false;
           updateStatusUI();
@@ -1423,14 +1493,12 @@
       async function rotateWindowIfNeeded() {
         const winDur = state.elapsedSec - windowStartSec;
         if (winDur < 90 || !mediaStream || state.isDiarizing) return;
-        // 현재 90초 구간을 최종 화자 확정 후 committedSegments에 보관하고 새 녹음 창 시작
+        // 미전송분을 확정하되, 새 대화가 적으면(침묵) 요청을 보내지 않는다.
+        // 미전송 오디오는 버퍼에 남아 다음 발화 때 함께 전송된다.
         await triggerDiarizeFromRecording();
         committedSegments = state.segments.filter((seg) => seg.source === 'diarized' || seg.locked);
-        captureOverlap();
-        wavReset();
+        trimWavBuffer();
         windowStartSec = state.elapsedSec;
-        state.diarizeCharsSinceLast = 0;
-        state.lastDiarizeAtSec = state.elapsedSec;
         if (mediaRecorder && mediaRecorder.state !== 'inactive') {
           try { mediaRecorder.stop(); } catch (_) {}
         }
@@ -1444,6 +1512,28 @@
       function wavReset() {
         wavPcmChunks = [];
         wavPcmSamples = 0;
+        wavBufferStartSample = 0;
+        lastSentSample = 0;
+      }
+
+      // 전송 완료 지점 - 겹침보다 오래된 PCM은 버려 버퍼가 무한히 자라지 않게 한다.
+      function trimWavBuffer() {
+        const keepFrom = Math.max(wavBufferStartSample, lastSentSample - OVERLAP_SEC * 16000);
+        let drop = keepFrom - wavBufferStartSample;
+        while (drop > 0 && wavPcmChunks.length) {
+          const chunk = wavPcmChunks[0];
+          if (chunk.length <= drop) {
+            wavPcmChunks.shift();
+            wavPcmSamples -= chunk.length;
+            wavBufferStartSample += chunk.length;
+            drop -= chunk.length;
+          } else {
+            wavPcmChunks[0] = chunk.subarray(drop);
+            wavPcmSamples -= drop;
+            wavBufferStartSample += drop;
+            drop = 0;
+          }
+        }
       }
 
       function floatToPcm16Resampled16k(float32Arr, inputSampleRate) {
@@ -1501,39 +1591,14 @@
         wavReset();
       }
 
-      // 현재 윈도우 마지막 약 20초 PCM과 그에 해당하는 확정 세그먼트를 겹침으로 보관
-      function captureOverlap() {
-        const want = OVERLAP_SEC * 16000;
-        const take = Math.min(want, wavPcmSamples);
-        if (take <= 0) {
-          overlapPcm = null;
-          overlapRefSegments = [];
-          return;
-        }
-        const tail = new Int16Array(take);
-        let writePos = take;
-        for (let i = wavPcmChunks.length - 1; i >= 0 && writePos > 0; i--) {
-          const chunk = wavPcmChunks[i];
-          const n = Math.min(chunk.length, writePos);
-          tail.set(chunk.subarray(chunk.length - n), writePos - n);
-          writePos -= n;
-        }
-        overlapPcm = tail;
-        overlapRefSegments = state.segments
-          .filter((seg) => seg.source === 'diarized' && seg.text && seg.text.trim())
-          .slice(-6)
-          .map((seg) => ({ speakerKey: seg.speakerKey, text: seg.text }));
-        if (!overlapRefSegments.length) overlapPcm = null;
-      }
-
-      function buildWavBlob(prefixPcm) {
-        const prefixLen = prefixPcm ? prefixPcm.length : 0;
-        const total = prefixLen + wavPcmSamples;
+      // 절대 샘플 구간 [startSample, endSample)만 잘라 WAV Blob으로 만든다.
+      function buildWavBlobRange(startSample, endSample) {
+        const total = Math.max(0, endSample - startSample);
         if (total <= 0) return null;
         const dataBytes = total * 2;
         const buf = new ArrayBuffer(44 + dataBytes);
         const view = new DataView(buf);
-        const wstr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+        const wstr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
         wstr(0, 'RIFF');
         view.setUint32(4, 36 + dataBytes, true);
         wstr(8, 'WAVE');
@@ -1548,25 +1613,68 @@
         wstr(36, 'data');
         view.setUint32(40, dataBytes, true);
         const pcmView = new Int16Array(buf, 44, total);
-        let off = 0;
-        if (prefixLen > 0) { pcmView.set(prefixPcm, 0); off = prefixLen; }
-        for (const chunk of wavPcmChunks) { pcmView.set(chunk, off); off += chunk.length; }
+        let chunkStart = wavBufferStartSample;
+        for (const chunk of wavPcmChunks) {
+          const chunkEnd = chunkStart + chunk.length;
+          const from = Math.max(startSample, chunkStart);
+          const to = Math.min(endSample, chunkEnd);
+          if (to > from) {
+            pcmView.set(chunk.subarray(from - chunkStart, to - chunkStart), from - startSample);
+          }
+          chunkStart = chunkEnd;
+          if (chunkStart >= endSample) break;
+        }
         return new Blob([buf], { type: 'audio/wav' });
       }
 
-      async function triggerDiarizeFromRecording() {
-        if (state.isDiarizing) return;
-        if (wavPcmSamples <= 0) return;
-        const useOverlap = !!(overlapPcm && overlapPcm.length && overlapRefSegments.length);
-        const blob = buildWavBlob(useOverlap ? overlapPcm : null);
-        if (!blob || blob.size <= 44) return;
-        const overlapSec = useOverlap ? overlapPcm.length / 16000 : 0;
-        const dur = Math.min(900, Math.max(1, state.elapsedSec - windowStartSec + overlapSec));
-        // 기준 세그먼트: 겹침이 있으면 겹침 기준, 없으면 같은 윈도우의 직전 확정 결과
-        const alignRef = useOverlap
-          ? overlapRefSegments
-          : state.segments.slice(committedSegments.length).filter((seg) => seg.source === 'diarized');
-        await callTranscribe1Diarize(blob, dur, { alignRef, stripOverlap: useOverlap });
+      // 증분 전송: 마지막 전송 지점 이후 새 오디오 + 직전 20초 겹침만 보낸다.
+      // options.force=true(수동 버튼)면 새 대화가 적어도 보낸다.
+      // 반환값: 실제로 전송·성공했으면 true, 스킵/실패면 false.
+      async function triggerDiarizeFromRecording(options = {}) {
+        if (state.isDiarizing) return false;
+        const totalSamples = wavBufferStartSample + wavPcmSamples;
+        const plan = planIncrementalSend({
+          bufferStartSample: wavBufferStartSample,
+          totalSamples,
+          lastSentSample,
+          overlapSamples: OVERLAP_SEC * 16000,
+          pendingChars: options.pendingChars == null ? state.diarizeCharsSinceLast : options.pendingChars,
+          minChars: MIN_DIARIZE_CHARS,
+          maxUnsentSamples: MAX_UNSENT_SEC * 16000,
+          force: !!options.force,
+        });
+        if (!plan.shouldSend) {
+          if (plan.effectiveLastSentSample > lastSentSample) {
+            // 오래된 침묵 구간은 버린다 (다음 발화부터 새로 전송).
+            lastSentSample = plan.effectiveLastSentSample;
+            trimWavBuffer();
+          }
+          return false;
+        }
+        const blob = buildWavBlobRange(plan.sendStartSample, plan.sendEndSample);
+        if (!blob || blob.size <= 44) return false;
+        // 겹침 구간에 해당하는 마지막 확정 세그먼트로 라벨을 정렬한다.
+        const alignRef = state.segments
+          .filter((seg) => seg.source === 'diarized' && seg.text && seg.text.trim())
+          .slice(-6)
+          .map((seg) => ({ speakerKey: seg.speakerKey, text: seg.text }));
+        const charsAtStart = state.diarizeCharsSinceLast;
+        const ok = await callTranscribe1Diarize(blob, plan.sentSamples / 16000, {
+          alignRef,
+          stripOverlap: plan.overlapSamplesActual > 0 && alignRef.length > 0,
+          incremental: true,
+        });
+        if (ok) {
+          // 성공한 경우에만 전송 지점을 전진시킨다. 실패하면 다음 기회에 같은 범위를 다시 보낸다.
+          lastSentSample = Math.max(lastSentSample, plan.sendEndSample);
+          state.diarizeCharsSinceLast = Math.max(0, state.diarizeCharsSinceLast - charsAtStart);
+          state.lastDiarizeAtSec = state.elapsedSec;
+          trimWavBuffer();
+        } else if (options.pendingChars != null) {
+          // 자동 실행 쪽에서 미리 0으로 만든 대화량을 되돌려 다음 기회에 재시도하게 한다.
+          state.diarizeCharsSinceLast += Math.max(0, options.pendingChars - charsAtStart);
+        }
+        return ok;
       }
 
       // ---------- Gemini Transcribe Live 1 (WebSocket 실시간 스트리밍) ----------
@@ -1848,8 +1956,6 @@
           // 새 윈도우 결과에 지워지지 않게 한다.
           state.segments.forEach((seg) => { if (seg.source === 'interim') seg.locked = true; });
           committedSegments = state.segments.slice();
-          overlapPcm = null;
-          overlapRefSegments = [];
           windowStartSec = 0;
           mediaRecorder = createFreshMediaRecorder(mediaStream);
 
@@ -1887,9 +1993,10 @@
                 const longWait = secSince >= 45 && state.diarizeCharsSinceLast >= Math.max(25, Math.floor(state.diarizeChars * 0.35));
                 const veryLongWait = secSince >= 70 && state.diarizeCharsSinceLast >= 15;
                 if ((enoughContent && secSince >= 10) || longWait || veryLongWait) {
+                  const pendingChars = state.diarizeCharsSinceLast;
                   state.diarizeCharsSinceLast = 0;
                   state.lastDiarizeAtSec = state.elapsedSec;
-                  triggerDiarizeFromRecording();
+                  triggerDiarizeFromRecording({ pendingChars });
                 } else {
                   const need = Math.max(0, state.diarizeChars - state.diarizeCharsSinceLast);
                   diarizeCountdown.textContent = `${liveState} · 화자 보정까지 ${need}자`;
@@ -1912,8 +2019,6 @@
 
       function stopRecording() {
         state.isRecording = false;
-        overlapPcm = null;
-        overlapRefSegments = [];
         releaseWakeLock();
         stopLiveTranscribeWS(true);
         stopSpeechRecognition();
@@ -1979,7 +2084,7 @@
                 source: 'diarized',
               });
               state.elapsedSec = Math.round(step.delay / 1000);
-              state.totalDiarizedSeconds = state.elapsedSec;
+              state.totalDiarizedSeconds = 0; // 데모는 실제 API 비용 없음
               renderTranscript({ newContent: true });
               updateStatusUI();
             } else {
@@ -2212,7 +2317,7 @@
       });
 
       btnDiarizeNow.addEventListener('click', () => {
-        if (state.isRecording) triggerDiarizeFromRecording();
+        if (state.isRecording) triggerDiarizeFromRecording({ force: true });
       });
 
       btnDemo.addEventListener('click', runDemo);
@@ -2303,8 +2408,6 @@
       el('btnClear').addEventListener('click', () => {
         state.segments = [];
         committedSegments = [];
-        overlapPcm = null;
-        overlapRefSegments = [];
         recordedChunks = [];
         windowStartSec = 0;
         state.elapsedSec = 0;
