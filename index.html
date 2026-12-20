@@ -88,6 +88,9 @@
         <span id="statusBadge" class="hidden sm:inline-flex text-xs px-2 py-0.5 rounded-full bg-slate-700/80 text-slate-200 font-medium whitespace-nowrap">대기 중</span>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
+        <button id="btnSummary" type="button" class="text-xs sm:text-sm px-2.5 py-1.5 rounded-lg border border-slate-600/60 hover:bg-slate-700/40 font-medium transition whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed">
+          📝 요약
+        </button>
         <button id="btnSettings" type="button" class="text-xs sm:text-sm px-2.5 py-1.5 rounded-lg border border-slate-600/60 hover:bg-slate-700/40 font-medium transition whitespace-nowrap">
           ⚙️ 설정
         </button>
@@ -346,6 +349,21 @@
     </div>
   </div>
 
+  <!-- 대화 요약 모달 -->
+  <div id="summaryModal" class="hidden fixed inset-0 z-50 bg-black/70 flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="panel border w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+      <div class="px-5 py-4 border-b flex items-center justify-between gap-2" style="border-color: var(--border-color);">
+        <h3 class="text-base font-bold">대화 요약</h3>
+        <span class="text-[11px]" style="color: var(--text-muted);">녹음·자막은 계속 진행됩니다</span>
+      </div>
+      <div id="summaryContent" class="px-5 py-4 overflow-y-auto scroll-area text-sm leading-relaxed whitespace-pre-wrap break-words min-h-[120px]"></div>
+      <div class="px-5 py-3 border-t flex justify-end gap-2" style="border-color: var(--border-color);">
+        <button id="btnCopySummary" type="button" disabled class="px-4 py-2 rounded-xl border border-slate-600/60 text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed">복사</button>
+        <button id="btnCloseSummary" type="button" class="px-4 py-2 rounded-xl bg-sky-500 text-slate-950 font-bold text-sm">닫기</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 토스트 -->
   <div id="toast" class="hidden fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-slate-900 border border-slate-600 text-white text-sm font-medium shadow-xl"></div>
 
@@ -389,6 +407,7 @@
         diarizeCountdown: 0,
         editingSpeakerKey: null,
         totalDiarizedSeconds: 0, // 화자 구분 API에 실제 전송한 누적 오디오 초 (겹침 포함)
+        isSummarizing: false, // 요약 요청 진행 중 (녹음·자막과는 독립)
       };
 
       // 오디오 / 타이머 핸들
@@ -485,6 +504,10 @@
       const btnStartStopLabel = el('btnStartStopLabel');
       const btnDiarizeNow = el('btnDiarizeNow');
       const btnTheme = el('btnTheme');
+      const btnSummary = el('btnSummary');
+      const summaryModal = el('summaryModal');
+      const summaryContent = el('summaryContent');
+      const btnCopySummary = el('btnCopySummary');
       const btnSettings = el('btnSettings');
       const settingsModal = el('settingsModal');
       const speakerModal = el('speakerModal');
@@ -573,6 +596,144 @@
         if (state.speakerNames[key]) return state.speakerNames[key];
         const idx = getSpeakerIndex(key);
         return `화자 ${idx + 1}`;
+      }
+
+      // === SUMMARY_LOGIC_START ===
+      // 요약 입력 구성 (순수 함수): 확정+임시 카드를 화자 이름과 함께 한 덩어리로 모은다.
+      // 너무 길면 최근 대화부터 maxChars까지만 남기고 truncated로 알린다.
+      const SUMMARY_MIN_CHARS = 50;
+      const SUMMARY_MAX_CHARS = 100000;
+
+      function summarySpeakerLabel(seg, speakerNames) {
+        if (!seg || seg.source !== 'diarized') return '화자 미지정';
+        const names = speakerNames || {};
+        if (names[seg.speakerKey]) return names[seg.speakerKey];
+        const m = String(seg.speakerKey || '').match(/(\d+)/);
+        return `화자 ${(m ? parseInt(m[1], 10) : 0) + 1}`;
+      }
+
+      function buildSummaryTranscript(segments, speakerNames, maxChars) {
+        const limit = maxChars || SUMMARY_MAX_CHARS;
+        const lines = (segments || [])
+          .filter((s) => s && typeof s.text === 'string' && s.text.trim())
+          .map((s) => `[${summarySpeakerLabel(s, speakerNames)}]${s.time ? ` (${s.time})` : ''} ${s.text.trim()}`);
+        const charCount = lines.reduce((sum, line) => sum + line.length, 0);
+        let kept = lines;
+        let truncated = false;
+        if (charCount > limit) {
+          truncated = true;
+          kept = [];
+          let total = 0;
+          for (let i = lines.length - 1; i >= 0; i--) {
+            const len = lines[i].length + 1;
+            if (total + len > limit && kept.length > 0) break;
+            kept.unshift(lines[i]);
+            total += len;
+          }
+        }
+        return {
+          text: kept.join('\n'),
+          charCount,
+          segmentCount: lines.length,
+          keptCount: kept.length,
+          truncated,
+        };
+      }
+
+      function buildSummaryPrompt(transcriptText, truncated) {
+        return [
+          '아래는 실시간 자막으로 기록된 대화입니다. 이 대화를 요약해 주세요.',
+          '- 요약은 대화에 쓰인 언어를 따라 작성하세요.',
+          '- 핵심 내용을 먼저 짧게 정리하세요.',
+          '- 결정된 사항이 있으면 "결정 사항"으로, 해야 할 일이 있으면 "할 일"로 구분해 적으세요. 없으면 그 항목은 생략하세요.',
+          '- 누가 말했는지가 중요하면 화자 이름을 밝혀 적으세요.',
+          '- 대화에 없는 내용은 지어내지 마세요. 자막 인식 오류로 보이는 부분은 맥락으로 자연스럽게 읽어 주세요.',
+          truncated ? '- 대화가 길어 앞부분 일부는 생략된 기록입니다. 주어진 범위 안에서만 요약하세요.' : '',
+          '',
+          '[대화 기록]',
+          transcriptText,
+        ].filter(Boolean).join('\n');
+      }
+
+      // generateContent / Interactions 응답에서 요약 텍스트만 뽑는다.
+      function extractSummaryText(data) {
+        if (!data || typeof data !== 'object') return '';
+        const parts = data.candidates && data.candidates[0] && data.candidates[0].content
+          ? data.candidates[0].content.parts : null;
+        if (Array.isArray(parts)) {
+          const text = parts.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('').trim();
+          if (text) return text;
+        }
+        if (typeof data.output_text === 'string' && data.output_text.trim()) return data.output_text.trim();
+        const texts = [];
+        const walk = (node, depth) => {
+          if (node == null || depth > 6) return;
+          if (Array.isArray(node)) { node.forEach((n) => walk(n, depth + 1)); return; }
+          if (typeof node === 'object') {
+            if (typeof node.text === 'string' && node.text.trim()) texts.push(node.text.trim());
+            Object.keys(node).forEach((k) => {
+              if (k !== 'text' && node[k] && typeof node[k] === 'object') walk(node[k], depth + 1);
+            });
+          }
+        };
+        walk(data.steps || data.outputs || [], 0);
+        return texts.join('\n').trim();
+      }
+      // === SUMMARY_LOGIC_END ===
+
+      let lastSummaryText = '';
+
+      // 현재까지의 대화를 요약해 모달로 보여준다. 녹음·자막 상태는 건드리지 않는다.
+      async function summarizeConversation() {
+        summaryModal.classList.remove('hidden');
+        if (state.isSummarizing) return;
+        const input = buildSummaryTranscript(state.segments, state.speakerNames);
+        lastSummaryText = '';
+        btnCopySummary.disabled = true;
+        if (input.charCount < SUMMARY_MIN_CHARS) {
+          summaryContent.textContent = '아직 요약할 대화가 충분하지 않습니다. 조금 더 대화한 뒤 다시 눌러 주세요.';
+          return;
+        }
+        if (!state.apiKey) {
+          summaryContent.textContent = '요약하려면 ⚙️ 설정에서 Gemini API 키를 먼저 입력해 주세요.';
+          return;
+        }
+        state.isSummarizing = true;
+        btnSummary.disabled = true;
+        btnSummary.textContent = '📝 요약 중…';
+        summaryContent.textContent = '대화를 요약하고 있습니다…';
+        try {
+          const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': state.apiKey,
+            },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: buildSummaryPrompt(input.text, input.truncated) }] }],
+              generationConfig: { temperature: 0.3, maxOutputTokens: 2048 },
+            }),
+          });
+          if (!res.ok) {
+            const errBody = await res.text().catch(() => '');
+            if (res.status === 429) {
+              throw new Error('무료/분당 요청 한도 초과(429). 잠시 후 다시 시도해 주세요.');
+            }
+            throw new Error(`API 오류 (${res.status}): ${errBody.slice(0, 300)}`);
+          }
+          const data = await res.json();
+          const text = extractSummaryText(data);
+          if (!text) throw new Error('요약 결과가 비어 있습니다. 잠시 후 다시 시도해 주세요.');
+          lastSummaryText = text;
+          summaryContent.textContent = text;
+          btnCopySummary.disabled = false;
+        } catch (err) {
+          summaryContent.textContent = `요약에 실패했습니다. ${err.message || '네트워크 또는 키를 확인하세요.'}`;
+        } finally {
+          state.isSummarizing = false;
+          btnSummary.disabled = false;
+          btnSummary.textContent = '📝 요약';
+        }
       }
 
       function applyTheme() {
@@ -2716,6 +2877,12 @@
 
       el('btnBannerClose').addEventListener('click', hideBanner);
 
+      btnSummary.addEventListener('click', () => { summarizeConversation(); });
+      el('btnCloseSummary').addEventListener('click', () => summaryModal.classList.add('hidden'));
+      btnCopySummary.addEventListener('click', () => {
+        if (lastSummaryText) copyTextToClipboard(lastSummaryText, '요약을 복사했습니다.');
+      });
+
       btnSettings.addEventListener('click', () => {
         apiKeyInput.value = state.apiKey;
         intervalSelect.value = String(state.diarizeChars);
@@ -2796,6 +2963,9 @@
         windowStartSec = 0;
         state.elapsedSec = 0;
         state.totalDiarizedSeconds = 0;
+        lastSummaryText = '';
+        summaryContent.textContent = '';
+        btnCopySummary.disabled = true;
         clearPersistedTranscript();
         liveInterimText.textContent = '여기에 말하는 내용이 즉시 표시됩니다…';
         liveInterimText.style.color = 'var(--text-muted)';
@@ -2807,6 +2977,7 @@
       // 모달 바깥 클릭 닫기
       settingsModal.addEventListener('click', (e) => { if (e.target === settingsModal) settingsModal.classList.add('hidden'); });
       speakerModal.addEventListener('click', (e) => { if (e.target === speakerModal) closeSpeakerModal(); });
+      summaryModal.addEventListener('click', (e) => { if (e.target === summaryModal) summaryModal.classList.add('hidden'); });
 
       // ---------- PWA 앱 설치 (PC 바탕화면 / 안드로이드 홈 화면) ----------
       let deferredInstallPrompt = null;
