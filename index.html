@@ -408,6 +408,11 @@
       let wakeLock = null;
       let windowStartSec = 0;
       let committedSegments = []; // 이전 90초 윈도우에서 확정된 화자 카드들
+      // 윈도우 회전 시 직전 구간 마지막 약 20초를 겹침(overlap)으로 보관해,
+      // 다음 요청에 앞에 붙여 보내고 응답 라벨을 기존 라벨로 정렬한다.
+      const OVERLAP_SEC = 20;
+      let overlapPcm = null; // Int16Array(16kHz) | null
+      let overlapRefSegments = []; // 겹침 구간에 해당하는 마지막 확정 세그먼트(최대 6개)
       let recognition = null;
       let timerInterval = null;
       let demoTimers = [];
@@ -1011,6 +1016,170 @@
         }
       }
 
+
+      // === SPEAKER_ALIGN_START ===
+      // 화자 라벨 정렬: 모델이 요청마다 새로 매기는 spk:N을 기존 라벨로 다시 매핑한다.
+      // 기준 세그먼트(겹침 구간 또는 같은 윈도우 직전 확정 결과)와 새 세그먼트를
+      // 텍스트 유사도로 대조해 매칭 길이 가중 투표로 라벨 대응을 정한다.
+      function normalizeAlignText(text) {
+        return String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+      }
+
+      function lcsLength(a, b) {
+        if (!a || !b) return 0;
+        if (a.includes(b) || b.includes(a)) return Math.min(a.length, b.length);
+        const aa = a.slice(0, 400);
+        const bb = b.slice(0, 400);
+        let prev = new Uint16Array(bb.length + 1);
+        let cur = new Uint16Array(bb.length + 1);
+        for (let i = 1; i <= aa.length; i++) {
+          cur[0] = 0;
+          for (let j = 1; j <= bb.length; j++) {
+            cur[j] = aa[i - 1] === bb[j - 1]
+              ? prev[j - 1] + 1
+              : Math.max(prev[j], cur[j - 1]);
+          }
+          const tmp = prev; prev = cur; cur = tmp;
+        }
+        return prev[bb.length];
+      }
+
+      // 원문에서 정규화 문자 n개에 해당하는 앞부분을 잘라낸 나머지를 돌려준다.
+      function trimNormalizedPrefix(text, nNorm) {
+        const src = String(text || '');
+        let count = 0;
+        let i = 0;
+        while (i < src.length && count < nNorm) {
+          if (/[\p{L}\p{N}]/u.test(src[i])) count++;
+          i++;
+        }
+        return src.slice(i).replace(/^[\s\p{P}]+/u, '').trim();
+      }
+
+      function alignSpeakerLabels(parsed, refSegments, options) {
+        const opts = options || {};
+        const stripOverlap = !!opts.stripOverlap;
+        const refs = (refSegments || []).filter((r) => r && r.speakerKey && normalizeAlignText(r.text));
+        const segs = (parsed || []).map((p, i) => ({ speakerKey: p.speakerKey, text: p.text, _origIdx: i }));
+        if (!segs.length || !refs.length) {
+          return segs.map(({ speakerKey, text }) => ({ speakerKey, text }));
+        }
+        const refNorms = refs.map((r) => normalizeAlignText(r.text));
+        const segNorms = segs.map((p) => normalizeAlignText(p.text));
+
+        // 세그먼트 쌍 후보: LCS 비율이 충분한 것만
+        const pairs = [];
+        for (let i = 0; i < refs.length; i++) {
+          for (let j = 0; j < segs.length; j++) {
+            const a = refNorms[i];
+            const b = segNorms[j];
+            if (!a || !b) continue;
+            const lcs = lcsLength(a, b);
+            const ratio = lcs / Math.min(a.length, b.length);
+            if ((lcs >= 3 && ratio >= 0.5) || (lcs > 0 && lcs === a.length && lcs === b.length)) {
+              pairs.push({ refIdx: i, segIdx: j, weight: lcs });
+            }
+          }
+        }
+        // 탐욕적 유일 매칭: 가중치 큰 순, 동률이면 순서가 가까운 순
+        pairs.sort((x, y) => (y.weight - x.weight) || (Math.abs(x.refIdx - x.segIdx) - Math.abs(y.refIdx - y.segIdx)));
+        const usedRef = new Set();
+        const usedSeg = new Set();
+        const matchedBySegIdx = new Map();
+        const votes = new Map(); // newLabel -> Map(refLabel -> weight)
+        for (const pair of pairs) {
+          if (usedRef.has(pair.refIdx) || usedSeg.has(pair.segIdx)) continue;
+          usedRef.add(pair.refIdx);
+          usedSeg.add(pair.segIdx);
+          matchedBySegIdx.set(pair.segIdx, pair);
+          const newLabel = segs[pair.segIdx].speakerKey;
+          const refLabel = refs[pair.refIdx].speakerKey;
+          if (!votes.has(newLabel)) votes.set(newLabel, new Map());
+          const m = votes.get(newLabel);
+          m.set(refLabel, (m.get(refLabel) || 0) + pair.weight);
+        }
+
+        // 라벨 대응 탐욕 배정: 투표 가중치 큰 순, 기존 라벨 하나에 새 라벨 하나만
+        const candidates = [];
+        for (const [newLabel, m] of votes) {
+          for (const [refLabel, weight] of m) {
+            if (weight >= 3) candidates.push({ newLabel, refLabel, weight });
+          }
+        }
+        candidates.sort((x, y) => y.weight - x.weight);
+        const mapping = new Map();
+        const takenTargets = new Set();
+        for (const c of candidates) {
+          if (mapping.has(c.newLabel) || takenTargets.has(c.refLabel)) continue;
+          mapping.set(c.newLabel, c.refLabel);
+          takenTargets.add(c.refLabel);
+        }
+
+        // 매핑 안 된 새 라벨: 기존 라벨과 겹치지 않으면 그대로, 겹치면 새 번호
+        const existing = new Set(opts.existingLabels || []);
+        for (const r of refs) existing.add(r.speakerKey);
+        let maxIdx = -1;
+        for (const label of [...existing, ...takenTargets]) {
+          const m = String(label).match(/(\d+)$/);
+          if (m) maxIdx = Math.max(maxIdx, parseInt(m[1], 10));
+        }
+        for (const seg of segs) {
+          if (mapping.has(seg.speakerKey)) continue;
+          if (!existing.has(seg.speakerKey) && !takenTargets.has(seg.speakerKey)) {
+            mapping.set(seg.speakerKey, seg.speakerKey);
+            takenTargets.add(seg.speakerKey);
+          } else {
+            maxIdx += 1;
+            const fresh = 'spk:' + maxIdx;
+            mapping.set(seg.speakerKey, fresh);
+            takenTargets.add(fresh);
+          }
+        }
+        for (const seg of segs) seg.speakerKey = mapping.get(seg.speakerKey) || seg.speakerKey;
+
+        let result = segs;
+        if (stripOverlap) {
+          // 겹침 구간에 해당하는 앞부분 세그먼트 제거.
+          // 경계 세그먼트가 기준 텍스트를 넘어 이어지면 뒷부분만 남긴다.
+          let start = 0;
+          while (start < result.length) {
+            const pair = matchedBySegIdx.get(result[start]._origIdx);
+            if (!pair) break;
+            const segNorm = segNorms[result[start]._origIdx];
+            const refNorm = refNorms[pair.refIdx];
+            if (segNorm.length > refNorm.length + 8 && segNorm.startsWith(refNorm)) {
+              const rest = trimNormalizedPrefix(result[start].text, refNorm.length);
+              if (rest) {
+                result[start] = { ...result[start], text: rest };
+                break;
+              }
+            }
+            start++;
+          }
+          result = result.slice(start);
+          // 매칭되지 않았더라도 기준 텍스트 꼬리와 겹치는 앞부분은 잘라낸다.
+          const refConcat = refNorms.join('');
+          while (result.length) {
+            const segNorm = normalizeAlignText(result[0].text);
+            let cut = 0;
+            const maxK = Math.min(segNorm.length, refConcat.length);
+            for (let k = maxK; k >= 8; k--) {
+              if (refConcat.endsWith(segNorm.slice(0, k))) { cut = k; break; }
+            }
+            if (!cut) break;
+            if (cut >= segNorm.length) { result = result.slice(1); continue; }
+            const rest = trimNormalizedPrefix(result[0].text, cut);
+            if (!rest) { result = result.slice(1); continue; }
+            result[0] = { ...result[0], text: rest };
+            break;
+          }
+        }
+        return result
+          .filter((p) => p.text && p.text.trim())
+          .map(({ speakerKey, text }) => ({ speakerKey, text }));
+      }
+      // === SPEAKER_ALIGN_END ===
+
       // 직전 확정 구간을 화자 라벨과 함께 문맥으로 만들어, 같은 목소리가 같은 번호로 유지되도록 유도
       function buildDiarizeContext() {
         if (!state.isRecording) return '';
@@ -1022,7 +1191,7 @@
         const lines = prev.map((s) => `${getSpeakerLabel(s.speakerKey)}: ${s.text.trim()}`);
         const namePairs = Object.keys(state.speakerNames)
           .filter((k) => state.speakerNames[k])
-          .map((k) => `${getSpeakerLabel(k)}=${state.speakerNames[k]}`)
+          .map((k) => `${k}=${state.speakerNames[k]}`)
           .join(', ');
         return [
           '아래는 같은 대화의 직전 기록입니다. 이어지는 대화이므로 화자 번호를 일관되게 유지하세요.',
@@ -1033,7 +1202,7 @@
         ].filter(Boolean).join('\n');
       }
 
-      async function callTranscribe1Diarize(audioBlob, durationSecApprox) {
+      async function callTranscribe1Diarize(audioBlob, durationSecApprox, alignOpts) {
         if (!state.apiKey) {
           showBanner('화자 구분을 사용하려면 설정(⚙️)에서 Gemini API 키를 입력해 주세요.', 'warn');
           return;
@@ -1092,7 +1261,19 @@
           }
 
           const data = await res.json();
-          const parsed = parseDiarizedResponse(data);
+          let parsed = parseDiarizedResponse(data);
+          const rawParsedCount = parsed.length;
+          if (alignOpts && Array.isArray(alignOpts.alignRef) && alignOpts.alignRef.length && parsed.length) {
+            const existingLabels = [
+              ...committedSegments.map((seg) => seg.speakerKey),
+              ...state.segments.filter((seg) => seg.source === 'diarized').map((seg) => seg.speakerKey),
+              ...Object.keys(state.speakerNames),
+            ];
+            parsed = alignSpeakerLabels(parsed, alignOpts.alignRef, {
+              stripOverlap: !!alignOpts.stripOverlap,
+              existingLabels,
+            });
+          }
           state.totalDiarizedSeconds += durationSecApprox;
 
           if (parsed.length > 0) {
@@ -1110,6 +1291,9 @@
             persistTranscriptNow();
             hideBanner();
             showToast(`화자 구분 갱신 완료 (${parsed.length}개 구간)`);
+          } else if (rawParsedCount > 0 && alignOpts && alignOpts.stripOverlap) {
+            // 겹침 구간만 다시 인식되고 새 구간 음성이 없는 경우: 기존 대화록 유지
+            showToast('새 구간에서 인식된 음성이 없습니다.');
           } else {
             console.warn('[diarize] empty parsed response:', JSON.stringify(data).slice(0, 2000));
             showToast('인식된 음성이 없습니다.');
@@ -1142,6 +1326,7 @@
         // 현재 90초 구간을 최종 화자 확정 후 committedSegments에 보관하고 새 녹음 창 시작
         await triggerDiarizeFromRecording();
         committedSegments = state.segments.filter((seg) => seg.source === 'diarized');
+        captureOverlap();
         wavReset();
         windowStartSec = state.elapsedSec;
         state.diarizeCharsSinceLast = 0;
@@ -1216,8 +1401,34 @@
         wavReset();
       }
 
-      function buildWavBlob() {
-        const total = wavPcmSamples;
+      // 현재 윈도우 마지막 약 20초 PCM과 그에 해당하는 확정 세그먼트를 겹침으로 보관
+      function captureOverlap() {
+        const want = OVERLAP_SEC * 16000;
+        const take = Math.min(want, wavPcmSamples);
+        if (take <= 0) {
+          overlapPcm = null;
+          overlapRefSegments = [];
+          return;
+        }
+        const tail = new Int16Array(take);
+        let writePos = take;
+        for (let i = wavPcmChunks.length - 1; i >= 0 && writePos > 0; i--) {
+          const chunk = wavPcmChunks[i];
+          const n = Math.min(chunk.length, writePos);
+          tail.set(chunk.subarray(chunk.length - n), writePos - n);
+          writePos -= n;
+        }
+        overlapPcm = tail;
+        overlapRefSegments = state.segments
+          .filter((seg) => seg.source === 'diarized' && seg.text && seg.text.trim())
+          .slice(-6)
+          .map((seg) => ({ speakerKey: seg.speakerKey, text: seg.text }));
+        if (!overlapRefSegments.length) overlapPcm = null;
+      }
+
+      function buildWavBlob(prefixPcm) {
+        const prefixLen = prefixPcm ? prefixPcm.length : 0;
+        const total = prefixLen + wavPcmSamples;
         if (total <= 0) return null;
         const dataBytes = total * 2;
         const buf = new ArrayBuffer(44 + dataBytes);
@@ -1238,16 +1449,24 @@
         view.setUint32(40, dataBytes, true);
         const pcmView = new Int16Array(buf, 44, total);
         let off = 0;
+        if (prefixLen > 0) { pcmView.set(prefixPcm, 0); off = prefixLen; }
         for (const chunk of wavPcmChunks) { pcmView.set(chunk, off); off += chunk.length; }
         return new Blob([buf], { type: 'audio/wav' });
       }
 
       async function triggerDiarizeFromRecording() {
         if (state.isDiarizing) return;
-        const blob = buildWavBlob();
+        if (wavPcmSamples <= 0) return;
+        const useOverlap = !!(overlapPcm && overlapPcm.length && overlapRefSegments.length);
+        const blob = buildWavBlob(useOverlap ? overlapPcm : null);
         if (!blob || blob.size <= 44) return;
-        const dur = Math.min(900, Math.max(1, state.elapsedSec - windowStartSec));
-        await callTranscribe1Diarize(blob, dur);
+        const overlapSec = useOverlap ? overlapPcm.length / 16000 : 0;
+        const dur = Math.min(900, Math.max(1, state.elapsedSec - windowStartSec + overlapSec));
+        // 기준 세그먼트: 겹침이 있으면 겹침 기준, 없으면 같은 윈도우의 직전 확정 결과
+        const alignRef = useOverlap
+          ? overlapRefSegments
+          : state.segments.slice(committedSegments.length).filter((seg) => seg.source === 'diarized');
+        await callTranscribe1Diarize(blob, dur, { alignRef, stripOverlap: useOverlap });
       }
 
       // ---------- Gemini Transcribe Live 1 (WebSocket 실시간 스트리밍) ----------
@@ -1535,6 +1754,8 @@
           startWavCapture(mediaStream);
 
           committedSegments = state.segments.filter((seg) => seg.source === 'diarized');
+          overlapPcm = null;
+          overlapRefSegments = [];
           windowStartSec = 0;
           mediaRecorder = createFreshMediaRecorder(mediaStream);
 
@@ -1597,6 +1818,8 @@
 
       function stopRecording() {
         state.isRecording = false;
+        overlapPcm = null;
+        overlapRefSegments = [];
         releaseWakeLock();
         stopLiveTranscribeWS(true);
         stopSpeechRecognition();
@@ -1981,6 +2204,8 @@
       el('btnClear').addEventListener('click', () => {
         state.segments = [];
         committedSegments = [];
+        overlapPcm = null;
+        overlapRefSegments = [];
         recordedChunks = [];
         windowStartSec = 0;
         state.elapsedSec = 0;
