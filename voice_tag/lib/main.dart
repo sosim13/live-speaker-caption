@@ -29,7 +29,7 @@ class VoiceTagApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: '화자자막',
+      title: 'Capturn',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         scaffoldBackgroundColor: kBgColor,
