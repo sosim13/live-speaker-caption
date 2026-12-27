@@ -273,6 +273,12 @@
             <option value="0">표시 안 함</option>
           </select>
           <p class="text-xs" style="color: var(--text-muted);">목소리 음높이로 기기 안에서만 추정합니다. 경계 음역이거나 표본이 적으면 표시하지 않습니다.</p>
+          <label for="speakerColorSelect" class="font-bold block pt-1">화자 구분 색상 사용</label>
+          <select id="speakerColorSelect" class="w-full px-3 py-2.5 rounded-xl border bg-slate-900/50 text-sm" style="border-color: var(--border-color); color: var(--text-main);">
+            <option value="1">사용 (화자마다 다른 색)</option>
+            <option value="0">사용 안 함 (모두 같은 중립 색)</option>
+          </select>
+          <p class="text-xs" style="color: var(--text-muted);">끄면 카드 테두리·배경과 화자 배지를 색으로 구분하지 않고 회색조로 표시합니다.</p>
         </div>
 
         <!-- 언어 선택 -->
@@ -382,6 +388,12 @@
         { bg: 'bg-rose-500/20', border: 'border-rose-400/60', badge: 'bg-rose-400 text-slate-950', text: 'text-rose-300', lightText: 'text-rose-700' },
         { bg: 'bg-lime-500/20', border: 'border-lime-400/60', badge: 'bg-lime-400 text-slate-950', text: 'text-lime-300', lightText: 'text-lime-700' },
       ];
+      // 색상 구분 OFF: 화자별 색 대신 중립 배지로 통일
+      const SPEAKER_COLOR_OFF_STYLE = {
+        bg: 'bg-slate-500/10',
+        border: 'border-slate-500/50',
+        badge: 'bg-slate-700 text-slate-200',
+      };
 
       // ---------- 상태 ----------
       const state = {
@@ -397,6 +409,7 @@
         diarizeChars: 100, // 이만큼 새 대화가 쌓이면 자동 화자 구분
         silenceTriggerMs: 1800, // 말이 끊긴 뒤 이만큼 침묵하면 글자 수와 무관하게 화자 구분 (0=끔)
         showPitchEstimate: true, // 음높이 기반 성별/연령대 추정 표시
+        speakerColor: true, // 화자별 카드·배지 색상 사용 (false=중립 색)
         diarizeCharsSinceLast: 0,
         lastDiarizeAtSec: 0,
         lang: 'ko-KR',
@@ -517,6 +530,7 @@
       const intervalSelect = el('intervalSelect');
       const silenceSelect = el('silenceSelect');
       const pitchSelect = el('pitchSelect');
+      const speakerColorSelect = el('speakerColorSelect');
       const langSelect = el('langSelect');
       const vocabInput = el('vocabInput');
       const toast = el('toast');
@@ -531,6 +545,7 @@
           if (typeof saved.diarizeChars === 'number') state.diarizeChars = saved.diarizeChars;
           if (typeof saved.silenceTriggerMs === 'number') state.silenceTriggerMs = saved.silenceTriggerMs;
           if (typeof saved.showPitchEstimate === 'boolean') state.showPitchEstimate = saved.showPitchEstimate;
+          if (typeof saved.speakerColor === 'boolean') state.speakerColor = saved.speakerColor;
           if (saved.lang) state.lang = saved.lang;
           if (saved.vocab) state.vocab = saved.vocab;
           if (saved.fontSize) state.fontSize = saved.fontSize;
@@ -548,6 +563,7 @@
             diarizeChars: state.diarizeChars,
             silenceTriggerMs: state.silenceTriggerMs,
             showPitchEstimate: state.showPitchEstimate,
+            speakerColor: state.speakerColor,
             lang: state.lang,
             vocab: state.vocab,
             fontSize: state.fontSize,
@@ -1154,7 +1170,7 @@
         state.segments.forEach((seg) => {
           const isDiarized = seg.source === 'diarized';
           const idx = getSpeakerIndex(seg.speakerKey) % SPEAKER_STYLES.length;
-          const st = SPEAKER_STYLES[idx];
+          const st = state.speakerColor === false ? SPEAKER_COLOR_OFF_STYLE : SPEAKER_STYLES[idx];
           const card = document.createElement('div');
           card.className = isDiarized
             ? `seg-card msg-enter rounded-2xl border-l-4 border ${st.border} ${st.bg} px-4 py-3`
@@ -2888,6 +2904,7 @@
         intervalSelect.value = String(state.diarizeChars);
         silenceSelect.value = String(state.silenceTriggerMs);
         pitchSelect.value = state.showPitchEstimate ? '1' : '0';
+        speakerColorSelect.value = state.speakerColor !== false ? '1' : '0';
         langSelect.value = state.lang;
         vocabInput.value = state.vocab;
         refreshMicDevices();
@@ -2904,6 +2921,7 @@
         state.diarizeChars = parseInt(intervalSelect.value, 10) || 0;
         state.silenceTriggerMs = parseInt(silenceSelect.value, 10) || 0;
         state.showPitchEstimate = pitchSelect.value !== '0';
+        state.speakerColor = speakerColorSelect.value !== '0';
         renderTranscript();
         state.lang = langSelect.value;
         state.vocab = vocabInput.value.trim();
